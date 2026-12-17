@@ -1,0 +1,9 @@
+# Tested-compatible set for Windows 64-bit + Python 3.10 (3.9 - 3.11 also work).
+# TensorFlow 2.15.1 requires numpy < 2.0, so numpy is pinned to 1.26.4.
+tensorflow==2.15.1
+numpy==1.26.4
+opencv-python==4.10.0.84
+Pillow==10.4.0
+matplotlib==3.8.4
+# Browser version (web_app.py)
+flask==3.1.3

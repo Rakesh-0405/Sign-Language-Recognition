@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign Language Recognition</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #eef1f7; color: #1d2433; font-family: "Segoe UI", system-ui, sans-serif; }
+  header { background: #1f2a44; color: #fff; padding: 16px 24px; }
+  h1 { margin: 0; font-size: 24px; }
+  header p { margin: 4px 0 0; color: #b9c3dc; font-size: 14px; }
+  #status { padding: 8px 24px; background: #dfe4ee; font-size: 14px; }
+  #status.good { color: #116b3a; } #status.warn { color: #8a4b08; } #status.bad { color: #a32a1d; }
+  main { display: grid; grid-template-columns: minmax(0, 3fr) minmax(280px, 2fr); gap: 16px;
+         max-width: 1180px; margin: 16px auto; padding: 0 20px; }
+  section { background: #fff; border: 1px solid #d7dce8; border-radius: 8px; padding: 16px; }
+  .wide { grid-column: 1 / -1; }
+  h2 { margin: 0 0 10px; font-size: 16px; }
+  #view { width: 100%; aspect-ratio: 4 / 3; object-fit: contain; background: #10131c; display: block; border-radius: 4px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  button { border: 0; border-radius: 6px; padding: 10px 14px; color: #fff; background: #2f6fed;
+           font: 600 14px "Segoe UI", system-ui, sans-serif; cursor: pointer; }
+  button:disabled { background: #b4bccb !important; cursor: default; }
+  #start { background: #157a45; } #stop { background: #c0392b; } #clear { background: #59627a; }
+  #sign { font-size: 110px; font-weight: 700; line-height: 1.15; text-align: center; color: #2f6fed; }
+  #conf, #top, #note { text-align: center; }
+  #top, #note { color: #5c6475; font-size: 14px; min-height: 20px; }
+  progress { width: 100%; height: 18px; margin: 8px 0; accent-color: #2f6fed; }
+  #processed { display: block; width: 200px; height: 200px; margin: 0 auto; border: 1px solid #d7dce8; }
+  ol { margin: 0; padding-left: 20px; line-height: 1.6; }
+  @media (max-width: 760px) { main { grid-template-columns: minmax(0, 1fr); } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Sign Language Recognition (Characters)</h1>
+  <p>American Sign Language fingerspelling | MediaPipe hand tracking + neural network</p>
+</header>
+<div id="status" role="status">Loading hand tracker and model ...</div>
+<main>
+  <section>
+    <h2>Camera / Input</h2>
+    <canvas id="view" width="640" height="480"></canvas>
+    <video id="video" muted playsinline hidden></video>
+    <div class="controls">
+      <button id="start">Start webcam</button>
+      <button id="stop" disabled>Stop</button>
+      <button id="image">Upload image</button>
+      <button id="movie">Upload video</button>
+      <button id="clear">Clear / reset</button>
+    </div>
+    <input id="imageFile" type="file" accept="image/png,image/jpeg,image/bmp" hidden>
+    <input id="movieFile" type="file" accept="video/*" hidden>
+  </section>
+  <section>
+    <h2>Predicted sign</h2>
+    <div id="sign">-</div>
+    <div id="conf">Confidence: -</div>
+    <progress id="bar" max="100" value="0" aria-label="Confidence"></progress>
+    <div id="top"></div>
+    <div id="note"></div>
+    <h2>Detected hand (model input)</h2>
+    <canvas id="processed" width="200" height="200" role="img" aria-label="Detected hand"></canvas>
+  </section>
+  <section class="wide">
+    <h2>Sentence Builder</h2>
+    <div id="sentence" style="font-size:24px; min-height:40px; padding:10px;">
+        Your sentence will appear here...
+    </div>
+    <div class="controls">
+        <button id="undo">Undo Last Sign</button>
+        <button id="clearSentence">Clear Sentence</button>
+    </div>
+</section>
+
+<section class="wide">
+    <h2>Detection History</h2>
+    <ol id="detectionHistory">
+        <li>No signs detected yet.</li>
+    </ol>
+    <button id="clearHistory">Clear History</button>
+</section>
+  <section class="wide">
+    <h2>How to use</h2>
+    <ol>
+      <li>Click <b>Start webcam</b> and allow camera access.</li>
+      <li>Show one hand to the camera, fully in view and well lit. Either hand works.</li>
+      <li>Hold the sign steady for about a second.</li>
+      <li>Your hand should be outlined with dots. If not, move closer or improve the light. J and Z involve movement, so hold their final pose.</li>
+    </ol>
+  </section>
+</main>
+<script type="module">
+import { FilesetResolver, HandLandmarker } from "/static/mediapipe/vision_bundle.mjs";
+
+const $ = id => document.getElementById(id);
+const view = $("view"), video = $("video"), ctx = view.getContext("2d");
+const hand = $("processed"), hctx = hand.getContext("2d");
+const BONES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+               [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const THRESHOLD = 0.6, WINDOW = 7;
+let sentenceText = "";
+let detectionHistory = [];
+let lastAcceptedLabel = "";
+// Stable prediction settings
+let candidateLabel = "";
+let stableFrameCount = 0;
+
+const REQUIRED_STABLE_FRAMES = 12;
+const MIN_ACCEPT_INTERVAL = 700;
+
+let lastAcceptedTime = 0;
+let mode = "idle", session = 0, stream = null, fileUrl = null, history = [];
+let tracker = null, model = null, runningMode = "IMAGE", lastTime = 0;
+
+function setStatus(text, kind = "") { $("status").textContent = text; $("status").className = kind; }
+
+// ---- recognition --------------------------------------------------------
+// Must match features() in train_landmarks.py.
+function features(points) {
+  const [x0, y0, z0] = points[0];
+  const scale = Math.max(1e-6, ...points.map(([x, y]) => Math.hypot(x - x0, y - y0)));
+  return points.flatMap(([x, y, z]) => [(x - x0) / scale, (y - y0) / scale, (z - z0) / scale]);
+}
+
+function classify(points) {
+  let x = features(points);
+  model.layers.forEach(({ w, b }, n) => {
+    const out = b.slice();
+    for (let i = 0; i < x.length; i++) if (x[i]) for (let j = 0; j < out.length; j++) out[j] += x[i] * w[i][j];
+    x = n < model.layers.length - 1 ? out.map(v => Math.max(v, 0)) : out;
+  });
+  const top = Math.max(...x), e = x.map(v => Math.exp(v - top)), sum = e.reduce((a, b) => a + b);
+  return e.map((v, i) => [model.labels[i], v / sum]).sort((a, b) => b[1] - a[1]);
+}
+
+async function useMode(m) {
+  if (runningMode !== m) { runningMode = m; await tracker.setOptions({ runningMode: m }); }
+}
+
+function toPixels(result, w, h) {
+  return result.landmarks.length ? result.landmarks[0].map(p => [p.x * w, p.y * h, p.z * w]) : null;
+}
+
+// Majority vote over recent frames so the letter does not flicker.
+function smooth([label, confidence]) {
+  history.push([confidence >= THRESHOLD ? label : null, confidence]);
+  if (history.length > WINDOW) history.shift();
+  const votes = {};
+  for (const [l] of history) if (l) votes[l] = (votes[l] || 0) + 1;
+  const [winner, count] = Object.entries(votes).sort((a, b) => b[1] - a[1])[0] || [null, 0];
+  if (!winner || count <= history.length / 2) return [null, confidence];
+  const c = history.filter(h => h[0] === winner).map(h => h[1]);
+  return [winner, c.reduce((a, b) => a + b) / c.length];
+}
+
+// ---- display ------------------------------------------------------------
+function clearResult() {
+  $("sign").textContent = "-"; $("conf").textContent = "Confidence: -"; $("bar").value = 0;
+  $("top").textContent = ""; $("note").textContent = "";
+  hctx.clearRect(0, 0, 200, 200); history = [];
+}
+
+function skeleton(c, pts, r) {
+  c.strokeStyle = "#2f6fed"; c.fillStyle = "#e0562b"; c.lineWidth = r * 0.8;
+  for (const [a, b] of BONES) { c.beginPath(); c.moveTo(pts[a][0], pts[a][1]); c.lineTo(pts[b][0], pts[b][1]); c.stroke(); }
+  for (const [x, y] of pts) { c.beginPath(); c.arc(x, y, r, 0, 7); c.fill(); }
+}
+
+function showHand(pts) {
+  const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+  const x0 = Math.min(...xs), y0 = Math.min(...ys), w = Math.max(...xs) - x0, h = Math.max(...ys) - y0;
+  const s = 170 / Math.max(w, h, 1);
+  hctx.clearRect(0, 0, 200, 200);
+  skeleton(hctx, pts.map(([x, y]) => [100 + (x - x0 - w / 2) * s, 100 + (y - y0 - h / 2) * s]), 4);
+}
+
+
+
+function showResult(ranked, isFrame) {
+    const [label, confidence] = isFrame
+        ? smooth(ranked[0])
+        : ranked[0];
+
+    const pct = (confidence * 100).toFixed(1);
+
+    // Display current prediction and confidence
+    $("sign").textContent = label || "?";
+    $("conf").textContent = `Confidence: ${pct}%`;
+    $("bar").value = pct;
+
+    // Display Top 3 predictions
+    $("top").textContent = "Top 3: " +
+        ranked.slice(0, 3).map(([l, c]) =>
+            `${l} ${(c * 100).toFixed(1)}%`
+        ).join(" | ");
+
+    // Confidence message
+    $("note").textContent =
+        label && confidence >= THRESHOLD
+            ? "Prediction detected. Hold the sign steady."
+            : "Low confidence - hold the sign steady.";
+
+    // Reset stability if prediction is uncertain
+    if (!label || confidence < THRESHOLD) {
+        candidateLabel = "";
+        stableFrameCount = 0;
+        return;
+    }
+
+    // Count consecutive frames with the same prediction
+    if (candidateLabel === label) {
+        stableFrameCount++;
+    } else {
+        candidateLabel = label;
+        stableFrameCount = 1;
+    }
+
+    // Wait until prediction is stable
+    if (stableFrameCount < REQUIRED_STABLE_FRAMES) {
+        $("note").textContent =
+            `Hold ${label} steady... ${stableFrameCount}/${REQUIRED_STABLE_FRAMES}`;
+        return;
+    }
+
+    const currentTime = Date.now();
+
+    // Do not accept the same letter repeatedly
+    if (label === lastAcceptedLabel) {
+        $("note").textContent = `Letter ${label} already added. Change the sign to continue.`;
+        return;
+    }
+
+    // Add a minimum time gap between accepted letters
+    if (currentTime - lastAcceptedTime < MIN_ACCEPT_INTERVAL) {
+        return;
+    }
+
+    // Accept the stable letter
+    sentenceText += label;
+    lastAcceptedLabel = label;
+    lastAcceptedTime = currentTime;
+
+    $("sentence").textContent = sentenceText;
+
+    // Update detection history only for accepted letters
+    detectionHistory.unshift({
+        label: label,
+        confidence: pct,
+        time: new Date().toLocaleTimeString()
+    });
+
+    detectionHistory = detectionHistory.slice(0, 20);
+
+    $("detectionHistory").innerHTML = detectionHistory.map(item =>
+        `<li>${item.label} - ${item.confidence}% - ${item.time}</li>`
+    ).join("");
+}
+
+
+function noHand() {
+    clearResult();
+
+    lastAcceptedLabel = "";
+    candidateLabel = "";
+    stableFrameCount = 0;
+
+    $("note").textContent = "No hand found";
+}
+
+function placeholder() {
+  view.width = 640; view.height = 480;
+  ctx.fillStyle = "#8d96ad"; ctx.font = "20px Segoe UI, sans-serif"; ctx.textAlign = "center";
+  ctx.fillText("Camera feed or uploaded image will appear here", 320, 240);
+}
+
+// ---- webcam / video -----------------------------------------------------
+function stop() {
+  session++; mode = "idle";
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; video.pause(); video.srcObject = null; video.removeAttribute("src"); video.load();
+  if (fileUrl) URL.revokeObjectURL(fileUrl);
+  fileUrl = null; $("start").disabled = !tracker; $("stop").disabled = true;
+}
+
+async function beginStream(newMode, setup) {
+  stop(); const mine = session;
+  $("start").disabled = true; $("stop").disabled = false;
+  try {
+    await setup(mine);
+    if (mine !== session) return;
+    await video.play();
+    await useMode("VIDEO");
+  } catch (e) {
+    if (mine !== session) return;
+    stop();
+    setStatus(newMode === "webcam"
+      ? `Could not open the webcam (${e.name}). Allow camera access in the browser and close other apps that use it.`
+      : "Could not open this video file in the browser.", "bad");
+    return;
+  }
+  if (mine !== session) return;
+  mode = newMode; clearResult();
+  view.width = video.videoWidth; view.height = video.videoHeight;
+  setStatus(newMode === "webcam" ? "Webcam running - show one hand." : "Playing video.", "good");
+  let seen = -1;
+  const tick = () => {
+    if (mine !== session) return;
+    if (video.ended) { stop(); setStatus("Video finished."); return; }
+    if (video.currentTime !== seen && video.readyState >= 2) {
+      seen = video.currentTime;
+      const w = view.width, h = view.height;
+      lastTime = Math.max(lastTime + 1, performance.now());
+      const pts = toPixels(tracker.detectForVideo(video, lastTime), w, h);
+      ctx.save();
+      if (mode === "webcam") { ctx.translate(w, 0); ctx.scale(-1, 1); }   // mirror, like the desktop app
+      ctx.drawImage(video, 0, 0, w, h);
+      if (pts) skeleton(ctx, pts, Math.max(3, h / 120));
+      ctx.restore();
+      if (pts) { showHand(mode === "webcam" ? pts.map(([x, y]) => [w - x, y]) : pts); showResult(classify(pts), true); }
+      else noHand();
+    }
+    requestAnimationFrame(tick);
+  };
+  tick();
+}
+
+// ---- image --------------------------------------------------------------
+async function analyseImage(f) {
+  stop(); const mine = session;
+  clearResult();
+  try {
+    const bmp = await createImageBitmap(f);
+    await useMode("IMAGE");
+    if (mine !== session) return;
+    view.width = bmp.width; view.height = bmp.height; ctx.drawImage(bmp, 0, 0);
+    let pts = null;
+    for (const pad of [0, 0.35]) {           // tight close-ups are found more easily with a border
+      const c = document.createElement("canvas"), x = c.getContext("2d");
+      c.width = bmp.width * (1 + 2 * pad); c.height = bmp.height * (1 + 2 * pad);
+      x.fillStyle = "#888"; x.fillRect(0, 0, c.width, c.height);
+      x.drawImage(bmp, bmp.width * pad, bmp.height * pad);
+      pts = toPixels(tracker.detect(c), c.width, c.height);
+      if (pts) { pts = pts.map(([a, b, z]) => [a - bmp.width * pad, b - bmp.height * pad, z]); break; }
+    }
+    setStatus("Image analysed: " + f.name);
+    if (!pts) { noHand(); return; }
+    skeleton(ctx, pts, Math.max(3, bmp.height / 120)); showHand(pts); showResult(classify(pts), false);
+  } catch (err) { if (mine === session) setStatus("Image error: " + err.message, "bad"); }
+}
+
+// ---- buttons ------------------------------------------------------------
+$("start").onclick = () => beginStream("webcam", async mine => {
+  if (!navigator.mediaDevices) throw new Error("Camera not available");
+  const s = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
+  if (mine !== session) { s.getTracks().forEach(t => t.stop()); return; }
+  stream = s; video.srcObject = s;
+});
+$("stop").onclick = () => { stop(); setStatus("Stopped."); };
+$("image").onclick = () => $("imageFile").click();
+$("movie").onclick = () => $("movieFile").click();
+$("imageFile").onchange = e => { const f = e.target.files[0]; e.target.value = ""; if (f) analyseImage(f); };
+$("movieFile").onchange = e => {
+  const f = e.target.files[0]; e.target.value = "";
+  if (f) beginStream("video", async () => { fileUrl = URL.createObjectURL(f); video.src = fileUrl; });
+};
+$("clear").onclick = () => { clearResult(); if (mode === "idle") placeholder(); setStatus("Cleared."); };
+// Sentence Builder controls
+$("undo").onclick = () => {
+    sentenceText = sentenceText.slice(0, -1);
+    $("sentence").textContent = sentenceText || "Your sentence will appear here...";
+};
+
+// Clear complete sentence
+$("clearSentence").onclick = () => {
+    sentenceText = "";
+    $("sentence").textContent = "Your sentence will appear here...";
+};
+
+// Clear detection history
+$("clearHistory").onclick = () => {
+    detectionHistory = [];
+    $("detectionHistory").innerHTML = "<li>No signs detected yet.</li>";
+    setStatus("Detection history cleared.");
+};
+
+// ---- start-up -----------------------------------------------------------
+placeholder();
+for (const id of ["start", "image", "movie"]) $(id).disabled = true;
+try {
+  const res = await fetch("/model.json");
+  if (!res.ok) throw new Error("model missing - run: python train_landmarks.py");
+  model = await res.json();
+  const files = await FilesetResolver.forVisionTasks("/static/mediapipe/wasm");
+  tracker = await HandLandmarker.createFromOptions(files, {
+    baseOptions: { modelAssetPath: "/static/mediapipe/hand_landmarker.task", delegate: "CPU" },
+    runningMode: "IMAGE", numHands: 1, minHandDetectionConfidence: 0.3 });
+  for (const id of ["start", "image", "movie"]) $(id).disabled = false;
+  setStatus(`Model ready (${model.labels.length} letters). Click Start webcam.`, "good");
+} catch (e) { setStatus("Could not start: " + e.message, "bad"); }
+</script>
+</body>
+</html>

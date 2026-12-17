@@ -1,0 +1,12 @@
+venv/
+.venv/
+__pycache__/
+*.pyc
+data/train/*
+data/test/*
+!data/train/.gitkeep
+!data/test/.gitkeep
+models/*
+!models/.gitkeep
+outputs/*
+!outputs/.gitkeep
