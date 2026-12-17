@@ -1,3 +1,4 @@
+
 # Sign Language Recognition (Characters)
 
 A vision-based system that recognises **American Sign Language (ASL) fingerspelling letters (A–Z)** from a webcam,
@@ -303,3 +304,4 @@ names the letter. It does not use TensorFlow or the CNN above. To retrain and re
 
 Training data (`data/landmarks/asl_landmarks.npz`): hand points from the Hugging Face datasets
 `sid220/asl-now-fingerspelling` (MIT licence) and `Marxulia/asl_sign_languages_alphabets_v03` (no licence stated).
+
